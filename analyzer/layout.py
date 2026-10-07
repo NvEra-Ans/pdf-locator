@@ -48,19 +48,60 @@ def order_blocks_reading_order(
     if not text_blocks:
         return []
 
+    # Largura máxima pra um bloco ainda contar como "estreito" (selo de
+    # cabeçalho/rodapé: número de página, título corrente, citação curta) --
+    # acima disso, mesmo estando na faixa de Y do cabeçalho/rodapé, o bloco é
+    # largo demais pra ser um desses e precisa ser tratado como corpo.
+    #
+    # BUG real encontrado com dado do usuario (livro "Libro de Citas", pagina
+    # impressa "8"): o ULTIMO extrato da coluna esquerda ("64 - ...") termina
+    # bem perto da margem inferior da pagina (top_y = 698.5 de uma altura de
+    # 792 = 88.1%), passando raspando o limiar antigo de rodape (88%). Sendo
+    # classificado como "rodape" em vez de "corpo", esse bloco -- que tem a
+    # largura INTEIRA de uma coluna normal (256pt, identica a qualquer outro
+    # paragrafo da mesma coluna) -- era arrancado da coluna esquerda e jogado
+    # pro final da pagina (ordenado so por Y junto com o numero de pagina e a
+    # citacao de rodape de verdade), depois de TODA a coluna direita. Isso
+    # fazia dois estragos ao mesmo tempo: (1) o extrato 64 era indexado fora
+    # de ordem (depois dos extratos 65-69 da coluna direita); e (2), pior, o
+    # fragmento orfao que sobra no topo da coluna direita (continuacao de um
+    # extrato anterior cortado na pagina de tras) ficava colado no final do
+    # extrato 63 (o ultimo que continuava "aberto" quando esse fragmento era
+    # processado), em vez de nunca chegar a essa posicao.
+    # Confirmado contra o PDF real do usuario (extratos 63 e 64, pagina
+    # impressa 8): um numero de pagina solto tem ~5pt de largura e uma
+    # citacao de rodape tem ~120pt -- um paragrafo de corpo real nessa mesma
+    # pagina tem ~256pt, quase a largura inteira da coluna. O limiar abaixo
+    # (35% da largura da pagina = ~214pt num layout de 612pt) separa
+    # claramente os dois casos reais confirmados.
+    max_header_footer_width = page_width * 0.35
+
     header, footer, body = [], [], []
     for b in text_blocks:
         bbox = b.get("bbox", [0, 0, 0, 0])
         top_y, bottom_y = bbox[1], bbox[3]
-        if bottom_y <= page_height * header_zone:
+        block_width = bbox[2] - bbox[0]
+        is_narrow_enough = block_width <= max_header_footer_width
+        if bottom_y <= page_height * header_zone and is_narrow_enough:
+            b["_column"] = "header"
             header.append(b)
-        elif top_y >= page_height * footer_zone:
+        elif top_y >= page_height * footer_zone and is_narrow_enough:
+            b["_column"] = "footer"
             footer.append(b)
         else:
             body.append(b)
 
     header.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
     footer.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+    # Marca cada bloco do corpo com qual coluna ele pertence ("left"/"right",
+    # ou "single" quando a página não foi reconhecida como 2 colunas de
+    # verdade -- ver _order_body_by_columns). Quem consome o resultado desta
+    # função (ex.: CitationsIndexer) usa essa marca pra manter um extrato
+    # "aberto" POR COLUNA em vez de um único extrato ativo global -- ver
+    # docstring de CitationsIndexer.index_document sobre o bug real que isso
+    # corrige (texto que continua da coluna direita de uma página pra coluna
+    # direita da página SEGUINTE, pulando por cima dos extratos novos que
+    # começam na coluna esquerda no meio do caminho).
     body_ordered = _order_body_by_columns(body, page_width, page_height)
 
     return header + body_ordered + footer
@@ -132,12 +173,19 @@ def _order_body_by_columns(
     if not is_two_column:
         # Fallback: coluna única, ordena por posição vertical (comportamento original)
         ordered = sorted(body, key=lambda b: (b["bbox"][1], b["bbox"][0]))
+        for b in ordered:
+            b["_column"] = "single"
         return ordered
 
     # Blocos ambíguos (largura total) são atribuídos à coluna mais próxima pelo centro
     for b in ambiguous:
         center_x = (b["bbox"][0] + b["bbox"][2]) / 2.0
         (left if center_x < mid else right).append(b)
+
+    for b in left:
+        b["_column"] = "left"
+    for b in right:
+        b["_column"] = "right"
 
     left.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
     right.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))

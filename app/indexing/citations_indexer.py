@@ -33,11 +33,49 @@ class CitationsIndexer(BaseIndexer):
         with self.db_conn.get_connection() as conn:
             cursor = conn.cursor()
 
-            active_entry_id = None
-            active_entry_text = []
-            active_entry_title = None
-            active_entry_location = None
-            active_entry_date = None
+            # Estado do extrato "aberto" (ainda acumulando texto), agora UM
+            # POR COLUNA ("left"/"right"/"single"/...), não mais um único
+            # estado global.
+            #
+            # BUG real encontrado com dado do usuario (livro "Libro de
+            # Citas", paginas impressas 7-8): esse livro tipografa as duas
+            # colunas da pagina como DUAS LINHAS DE FLUXO INDEPENDENTES -- um
+            # extrato que comeca na coluna DIREITA de uma pagina e e cortado
+            # pelo fim da pagina continua no topo da coluna DIREITA da
+            # pagina SEGUINTE, mesmo que, no meio do caminho (na coluna
+            # ESQUERDA dessa mesma pagina seguinte), varios extratos NOVOS ja
+            # tenham comecado e terminado. Confirmado com o PDF real: o
+            # extrato 60 comeca no fim da coluna direita da pagina 7, e sua
+            # continuacao ("detener las cosas que usted quiere...") aparece
+            # no TOPO da coluna direita da pagina 8 -- mas os extratos 61-64
+            # (coluna esquerda da pagina 8) sao impressos ANTES dessa
+            # continuacao na ordem de leitura da pagina (esquerda inteira,
+            # depois direita). Com um unico "extrato ativo" global, esse
+            # fragmento orfao (sem numero na frente) colava no extrato que
+            # por acaso estivesse ativo NAQUELE PONTO da varredura -- ou o
+            # extrato 63 (se a pagina toda caisse no fallback de ordenacao
+            # unica) ou o extrato 64 (apos corrigir esse fallback), nunca no
+            # 60 — a quem esse texto pertence de verdade.
+            # Corrigido mantendo um extrato aberto POR COLUNA (usando a
+            # marca "_column" que analyzer.layout.order_blocks_reading_order
+            # agora grava em cada bloco): o fragmento orfao da coluna direita
+            # encontra o extrato 60 ainda aberto nesse MESMO slot "right"
+            # (nunca fechado, porque os extratos 61-64 abriram e fecharam
+            # tudo dentro do slot "left", sem nunca tocar no "right"), e cola
+            # certo.
+            # RISCO CONHECIDO (nao verificado): confirmado só com esta
+            # página real; não testei contra o livro inteiro (190+ extratos)
+            # pra garantir que esse padrão de "colunas como fluxos
+            # independentes" é consistente do início ao fim.
+            column_slots = {}
+            current_layout_mode = None  # "single" ou "two_column" -- ver uso abaixo
+
+            def _get_slot(column_key: str) -> dict:
+                return column_slots.setdefault(
+                    column_key,
+                    {"entry_id": None, "text": [], "title": None, "location": None, "date": None},
+                )
+
             printed_label = "1"
 
             # Alguns livros de citações têm, além do corpo principal (numerado
@@ -106,6 +144,28 @@ class CitationsIndexer(BaseIndexer):
                 # um extrato que começa na coluna esquerda e continua na direita.
                 blocks = order_blocks_reading_order(raw_blocks, width, height)
 
+                # Quando a página muda de "coluna única" para "2 colunas" (ou
+                # vice-versa) em relação à página anterior, fecha qualquer
+                # extrato que tenha ficado aberto no(s) slot(s) do MODO
+                # ANTERIOR — sem isso, um extrato aberto no slot "single"
+                # (ex.: páginas de rosto/intro antes do corpo em 2 colunas
+                # começar) nunca mais seria fechado por um número novo (que,
+                # a partir daí, só chega nos slots "left"/"right"), ficando
+                # "preso" aberto até o fim do documento inteiro.
+                page_column_tags = {b.get("_column", "single") for b in blocks if b.get("_column") in ("left", "right", "single")}
+                page_mode = "two_column" if ("left" in page_column_tags or "right" in page_column_tags) else "single"
+                if current_layout_mode is not None and page_mode != current_layout_mode:
+                    stale_keys = ["single"] if current_layout_mode == "single" else ["left", "right"]
+                    for key in stale_keys:
+                        stale_slot = column_slots.get(key)
+                        if stale_slot and stale_slot["entry_id"] is not None:
+                            self._close_entry(
+                                cursor, stale_slot["entry_id"], doc_id, printed_label,
+                                stale_slot["text"], stale_slot["title"], stale_slot["location"], stale_slot["date"]
+                            )
+                            del column_slots[key]
+                current_layout_mode = page_mode
+
                 # IMPORTANTE: o teste de "isso começa um novo extrato numerado?"
                 # precisa ser feito LINHA por LINHA, não por bloco inteiro. O
                 # PyMuPDF às vezes agrupa, no mesmo bloco, a linha de atribuição
@@ -116,6 +176,7 @@ class CitationsIndexer(BaseIndexer):
                 # início), fundindo os dois extratos em um só.
                 for b in blocks:
                     bbox = b.get("bbox")
+                    slot = _get_slot(b.get("_column", "single"))
                     for line in b.get("lines", []):
                         line_text = "".join([s.get("text", "") for s in line.get("spans", [])]).strip()
                         if not line_text:
@@ -136,19 +197,21 @@ class CitationsIndexer(BaseIndexer):
                         if res["is_page_number_candidate"]:
                             continue
 
-                        # Ainda não há entrada ativa: abre uma entrada de introdução/capa
-                        if active_entry_id is None:
-                            active_entry_id = self._start_entry(cursor, doc_id, "Intro/Capa")
-                            active_entry_text = []
-                            active_entry_title = None
-                            active_entry_location = None
-                            active_entry_date = None
+                        # Ainda não há entrada ativa NESTA COLUNA: abre uma
+                        # entrada de introdução/capa nela.
+                        if slot["entry_id"] is None:
+                            slot["entry_id"] = self._start_entry(cursor, doc_id, "Intro/Capa")
+                            slot["text"] = []
+                            slot["title"] = None
+                            slot["location"] = None
+                            slot["date"] = None
 
-                        # Linha inicia uma nova entrada numerada -> fecha a anterior e abre esta
+                        # Linha inicia uma nova entrada numerada -> fecha a anterior
+                        # (desta MESMA coluna) e abre esta.
                         if res["is_paragraph_candidate"]:
                             self._close_entry(
-                                cursor, active_entry_id, doc_id, printed_label,
-                                active_entry_text, active_entry_title, active_entry_location, active_entry_date
+                                cursor, slot["entry_id"], doc_id, printed_label,
+                                slot["text"], slot["title"], slot["location"], slot["date"]
                             )
                             entry_num = res["detected_paragraph_num"]
                             if current_part:
@@ -156,20 +219,21 @@ class CitationsIndexer(BaseIndexer):
                                 # (ex.: extrato "7" do corpo principal vs. "7-A" da
                                 # Parte A) — sem isso os dois colidem na busca.
                                 entry_num = f"{entry_num}-{current_part}"
-                            active_entry_id = self._start_entry(cursor, doc_id, entry_num)
-                            active_entry_text = [line_text]
-                            active_entry_title = None
-                            active_entry_location = None
-                            active_entry_date = None
+                            slot["entry_id"] = self._start_entry(cursor, doc_id, entry_num)
+                            slot["text"] = [line_text]
+                            slot["title"] = None
+                            slot["location"] = None
+                            slot["date"] = None
 
                         # Linha "Cidade, Estado., DD-MM-AA" -> fecha a citação/atribuição
-                        # do extrato atual. A linha anterior (já no corpo do texto) é o
-                        # título em negrito da referência ("Mire hacia Jesús, Pág. X...");
-                        # as duas saem do corpo e viram source_title/location/date_str.
-                        elif res["is_location_date_candidate"] and active_entry_text:
-                            active_entry_title = active_entry_text.pop()
-                            active_entry_location = res["detected_location"]
-                            active_entry_date = res["detected_date"]
+                        # do extrato atual (desta coluna). A linha anterior (já no corpo
+                        # do texto) é o título em negrito da referência ("Mire hacia
+                        # Jesús, Pág. X..."); as duas saem do corpo e viram
+                        # source_title/location/date_str.
+                        elif res["is_location_date_candidate"] and slot["text"]:
+                            slot["title"] = slot["text"].pop()
+                            slot["location"] = res["detected_location"]
+                            slot["date"] = res["detected_date"]
 
                         # Cabeçalho/rodapé repetido do livro (ex.: o título "CITAS
                         # DEL MENSAJE DEL PROFETA" que aparece em toda página) não
@@ -190,19 +254,20 @@ class CitationsIndexer(BaseIndexer):
                             continue
 
                         else:
-                            active_entry_text.append(line_text)
+                            slot["text"].append(line_text)
 
                         cursor.execute(
                             "INSERT INTO entry_chunks (entry_id, page_id, chunk_text, bbox) VALUES (?, ?, ?, ?)",
-                            (active_entry_id, page_db_id, line_text, json.dumps(bbox))
+                            (slot["entry_id"], page_db_id, line_text, json.dumps(bbox))
                         )
 
-            # Fecha a última entrada pendente ao final do documento
-            if active_entry_id is not None:
-                self._close_entry(
-                    cursor, active_entry_id, doc_id, printed_label,
-                    active_entry_text, active_entry_title, active_entry_location, active_entry_date
-                )
+            # Fecha todas as entradas pendentes (de TODAS as colunas) ao final do documento
+            for slot in column_slots.values():
+                if slot["entry_id"] is not None:
+                    self._close_entry(
+                        cursor, slot["entry_id"], doc_id, printed_label,
+                        slot["text"], slot["title"], slot["location"], slot["date"]
+                    )
 
             conn.commit()
         return True
