@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QApplication
 )
 from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal
-from PySide6.QtGui import QIcon, QPixmap, QFont
+from PySide6.QtGui import QIcon, QPixmap, QFont, QKeySequence, QShortcut
 
 from app.database.connection import DatabaseConnection
 from app.search.engine import SearchEngine
@@ -20,6 +20,7 @@ from app.version import APP_NAME, APP_NAME_SHORT, APP_VERSION
 from app.ui.theme import ThemeManager
 from app.ui.mirror_window import MirrorWindow
 from app.ui.history_window import HistoryWindow
+from app.ui.widgets import SelectAllOnClickLineEdit
 from app.search.history import SearchHistoryManager
 from app.paths import get_db_path
 
@@ -102,6 +103,10 @@ class MainWindow(QMainWindow):
         self._last_edited_field = None
         self._search_had_page_and_number_filters = False
         self._search_is_fallback_retry = False
+        # Ligado por "Novo" (_new_search) quando ha uma busca rodando em
+        # segundo plano: o resultado dela chega depois que a tela ja foi
+        # limpa e nao deve repovoar a tabela, nem entrar no Historico.
+        self._search_cancelled = False
 
     def _set_last_edited_field(self, field_name: str):
         self._last_edited_field = field_name
@@ -188,7 +193,7 @@ class MainWindow(QMainWindow):
         search_box = QHBoxLayout()
 
         self.lbl_page = QLabel("Página:")
-        self.txt_page = QLineEdit()
+        self.txt_page = SelectAllOnClickLineEdit()
         self.txt_page.setPlaceholderText("ex: 14A")
         self.txt_page.returnPressed.connect(self._perform_search)
         # PEDIDO REAL do usuário: se ele digita uma página, pesquisa, e
@@ -220,7 +225,7 @@ class MainWindow(QMainWindow):
         search_box.addWidget(self.btn_next_page)
 
         self.lbl_para = QLabel("Parágrafo:")
-        self.txt_para = QLineEdit()
+        self.txt_para = SelectAllOnClickLineEdit()
         self.txt_para.setPlaceholderText("ex: 140")
         self.txt_para.returnPressed.connect(self._perform_search)
         self.txt_para.textEdited.connect(lambda: self._set_last_edited_field("para"))
@@ -228,7 +233,7 @@ class MainWindow(QMainWindow):
         search_box.addWidget(self.txt_para)
 
         self.lbl_entry = QLabel("Extrato:")
-        self.txt_entry = QLineEdit()
+        self.txt_entry = SelectAllOnClickLineEdit()
         self.txt_entry.setPlaceholderText("ex: 1057")
         self.txt_entry.returnPressed.connect(self._perform_search)
         self.txt_entry.textEdited.connect(lambda: self._set_last_edited_field("entry"))
@@ -242,10 +247,23 @@ class MainWindow(QMainWindow):
     def _build_text_row(self):
         text_box = QHBoxLayout()
         text_box.addWidget(QLabel("Texto:"))
-        self.txt_text = QLineEdit()
+        self.txt_text = SelectAllOnClickLineEdit()
         self.txt_text.setPlaceholderText("Digite o trecho a pesquisar...")
         self.txt_text.returnPressed.connect(self._perform_search)
         text_box.addWidget(self.txt_text)
+
+        # PEDIDO REAL do usuario: botao "Novo" pra zerar a pesquisa (campos,
+        # resultados e detalhes) de uma vez, mais atalho de teclado (Ctrl+N)
+        # pra usar durante o culto sem pegar o mouse. De PROPOSITO nao mexe
+        # na Tela de Leitura (segundo monitor): ela continua mostrando o
+        # ultimo texto ate aparecer outro resultado -- limpar ali apagaria
+        # o texto da congregacao no meio de uma leitura.
+        self.btn_new = QPushButton("Novo")
+        self.btn_new.setToolTip("Limpa os campos e os resultados para uma nova pesquisa (Ctrl+N)")
+        self.btn_new.clicked.connect(self._new_search)
+        text_box.addWidget(self.btn_new)
+        self.shortcut_new = QShortcut(QKeySequence("Ctrl+N"), self)
+        self.shortcut_new.activated.connect(self._new_search)
 
         self.btn_search = QPushButton("Pesquisar")
         self.btn_search.setObjectName("PrimaryButton")
@@ -391,6 +409,17 @@ class MainWindow(QMainWindow):
         # de busca (e os resultados da busca anterior, que também não
         # fazem mais sentido pra um documento diferente) sempre que o
         # documento selecionado muda.
+        self._reset_search_state("Nenhum resultado encontrado")
+
+    def _reset_search_state(self, header_text: str):
+        """Limpa campos de busca, resultados e painel de detalhes. Usado ao
+        trocar de documento e pelo botao "Novo". NAO mexe na Tela de Leitura
+        (ver comentario em _build_text_row) nem na caixa Busca Aproximada,
+        que e uma preferencia e nao um filtro.
+
+        Zera tambem _last_edited_field: sem isso, a proxima busca poderia
+        priorizar um campo "ultimo editado" que ja nao existe mais.
+        """
         self.txt_page.clear()
         self.txt_para.clear()
         self.txt_entry.clear()
@@ -398,8 +427,16 @@ class MainWindow(QMainWindow):
         self.table.setRowCount(0)
         self.current_results = []
         self.txt_detail.clear()
-        self.lbl_detail_header.setText("Nenhum resultado encontrado")
+        self.lbl_detail_header.setText(header_text)
         self._last_edited_field = None
+
+    def _new_search(self):
+        # Se ha uma busca rodando (botao Pesquisar desabilitado), marca como
+        # cancelada pra o resultado atrasado ser descartado.
+        if not self.btn_search.isEnabled():
+            self._search_cancelled = True
+        self._reset_search_state("Detalhes do Texto Selecionado")
+        self.txt_page.setFocus()
 
     def _import_pdf(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Selecionar PDF", "", "Arquivos PDF (*.pdf)")
@@ -544,6 +581,7 @@ class MainWindow(QMainWindow):
         # decidir em _on_search_finished se vale a pena tentar de novo.
         self._search_had_page_and_number_filters = bool(page) and bool(para or entry)
         self._search_is_fallback_retry = _is_fallback_retry
+        self._search_cancelled = False
 
         # Guarda os termos usados nesta busca e o título do documento --
         # usados em _on_search_finished para gravar no Histórico de
@@ -582,6 +620,14 @@ class MainWindow(QMainWindow):
         self._search_thread.start()
 
     def _on_search_finished(self, results):
+        # "Novo" foi clicado enquanto esta busca rodava: descarta o resultado
+        # (nem tabela, nem Historico, nem tentativa de fallback).
+        if self._search_cancelled:
+            self._search_cancelled = False
+            self.btn_search.setEnabled(True)
+            self.btn_search.setText("Pesquisar")
+            return
+
         # Ver comentário em _perform_search: se a busca combinada
         # (página + parágrafo/extrato) não achou nada, tenta de novo
         # automaticamente usando só o campo editado por último, limpando
@@ -697,6 +743,9 @@ class MainWindow(QMainWindow):
     def _on_search_failed(self, error_msg):
         self.btn_search.setEnabled(True)
         self.btn_search.setText("Pesquisar")
+        if self._search_cancelled:
+            self._search_cancelled = False
+            return
         self.lbl_detail_header.setText("Erro na pesquisa")
         QMessageBox.critical(self, "Erro na pesquisa", f"Falha ao pesquisar:\n{error_msg}")
 
