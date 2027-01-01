@@ -23,12 +23,38 @@ esquerda + direita. Documentos de coluna única continuam funcionando normalment
 
 from typing import List, Dict, Any
 
+from analyzer.pattern_detector import PatternDetector
+
 
 def _block_text(block: Dict[str, Any]) -> str:
     text = ""
     for line in block.get("lines", []):
         text += "".join(s.get("text", "") for s in line.get("spans", [])) + " "
     return text.strip()
+
+
+def _is_header_footer_by_content(block: Dict[str, Any], page_width: float, page_height: float) -> bool:
+    """True só se TODAS as linhas do bloco são reconhecidas, pelo CONTEÚDO, como
+    cabeçalho/rodapé do livro (número de página, marcador "7-A"/"1-B", título
+    repetido como "WILLIAM MARRION BRANHAM" ou linha toda em maiúsculas).
+
+    Mesma filosofia já documentada em PatternDetector ("reconhecer cabeçalho/
+    rodapé pelo CONTEÚDO da linha, não pela posição"). A zona de posição sozinha
+    não basta: as linhas de atribuição de uma citação (título em negrito +
+    "Cidade, Est., data"), quando caem no topo ou no pé de uma coluna, têm
+    a mesma posição e largura de um cabeçalho/rodapé de verdade.
+    """
+    bbox = block.get("bbox", [0, 0, 0, 0])
+    found_any = False
+    for line in block.get("lines", []):
+        line_text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
+        if not line_text:
+            continue
+        found_any = True
+        res = PatternDetector.analyze_text_span(line_text, bbox, page_width, page_height)
+        if not res["is_header_or_footer"]:
+            return False
+    return found_any
 
 
 def order_blocks_reading_order(
@@ -76,16 +102,42 @@ def order_blocks_reading_order(
     # claramente os dois casos reais confirmados.
     max_header_footer_width = page_width * 0.35
 
+    # SEGUNDO BUG real da mesma família (relatado pelo usuário, v2.7.6): largura
+    # e posição ainda não bastam. No "Libro de Citas" a linha de atribuição de
+    # um extrato (título em negrito + "Jeffersonville, Ind., 11-8-59") é um
+    # bloco ESTREITO (~116-150pt) e, quando o extrato é o último (ou o
+    # primeiro) da coluna, cai dentro da faixa de 88% (ou 12%) da página --
+    # mesma posição e largura de um rodapé/cabeçalho de verdade. Resultado:
+    #   - extrato 239 (pág. 28): o local/data caía no "rodapé" e era processado
+    #     DEPOIS da coluna direita inteira; o título ficava colado no corpo do
+    #     239 e a linha de atribuição "roubava" uma linha do extrato 240;
+    #   - extrato 316 (pág. 38->39): o título "Guardia, qué de la noche" caía no
+    #     "cabeçalho" e era processado ANTES do resto do fragmento que continua
+    #     na página seguinte; aí o fim do texto ("que acontecer.") acabava
+    #     tomado como se fosse o título da citação.
+    # Correção: só conta como cabeçalho/rodapé o que o CONTEÚDO reconhece como
+    # tal (ver _is_header_footer_by_content). Tudo o mais, mesmo em cima da
+    # faixa, é corpo e segue a ordem normal das colunas.
+
     header, footer, body = [], [], []
     for b in text_blocks:
         bbox = b.get("bbox", [0, 0, 0, 0])
         top_y, bottom_y = bbox[1], bbox[3]
         block_width = bbox[2] - bbox[0]
         is_narrow_enough = block_width <= max_header_footer_width
-        if bottom_y <= page_height * header_zone and is_narrow_enough:
+        in_header_zone = bottom_y <= page_height * header_zone
+        in_footer_zone = top_y >= page_height * footer_zone
+        # Só "vira" cabeçalho/rodapé quem está na faixa de posição, é estreito
+        # E é reconhecido pelo conteúdo como tal (ver comentário abaixo).
+        is_margin_element = (
+            (in_header_zone or in_footer_zone)
+            and is_narrow_enough
+            and _is_header_footer_by_content(b, page_width, page_height)
+        )
+        if is_margin_element and in_header_zone:
             b["_column"] = "header"
             header.append(b)
-        elif top_y >= page_height * footer_zone and is_narrow_enough:
+        elif is_margin_element:
             b["_column"] = "footer"
             footer.append(b)
         else:
