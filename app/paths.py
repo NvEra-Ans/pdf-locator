@@ -44,3 +44,11 @@ def get_data_dir() -> str:
 
 def get_db_path() -> str:
     return os.path.join(get_data_dir(), "locator.db")
+
+
+def get_books_dir() -> str:
+    """Pasta onde ficam os PDFs baixados automaticamente (app/library).
+    Fica ao lado do banco, em dados do usuário (gravável sem administrador)."""
+    books_dir = os.path.join(get_data_dir(), "books")
+    os.makedirs(books_dir, exist_ok=True)
+    return books_dir

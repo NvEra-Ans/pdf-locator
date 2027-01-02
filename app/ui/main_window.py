@@ -21,6 +21,10 @@ from app.ui.theme import ThemeManager
 from app.ui.mirror_window import MirrorWindow
 from app.ui.history_window import HistoryWindow
 from app.ui.widgets import SelectAllOnClickLineEdit
+from app.library.sync import LibrarySync, DOWNLOADED, REINDEXED, ERROR as SYNC_ERROR
+from app.library.worker import LibrarySyncWorker
+from app.paths import get_books_dir
+from app.version import APP_VERSION
 from app.search.history import SearchHistoryManager
 from app.paths import get_db_path
 
@@ -183,6 +187,13 @@ class MainWindow(QMainWindow):
         self.btn_import = QPushButton("Importar PDF...")
         self.btn_import.clicked.connect(self._import_pdf)
         doc_box.addWidget(self.btn_import)
+
+        # Baixa/atualiza os livros do catálogo (app/library). Roda sozinho ao
+        # abrir o app; o botão serve para tentar de novo (ex.: estava sem internet).
+        self.btn_sync_library = QPushButton("Atualizar livros")
+        self.btn_sync_library.setToolTip("Baixa e importa os livros do catálogo, se ainda não estiverem atualizados")
+        self.btn_sync_library.clicked.connect(lambda: self.start_library_sync(manual=True))
+        doc_box.addWidget(self.btn_sync_library)
 
         self.btn_delete_doc = QPushButton("Excluir Documento")
         self.btn_delete_doc.clicked.connect(self._delete_document)
@@ -437,6 +448,81 @@ class MainWindow(QMainWindow):
             self._search_cancelled = True
         self._reset_search_state("Detalhes do Texto Selecionado")
         self.txt_page.setFocus()
+
+    # ------------------------------------------------- Biblioteca (download)
+
+    def _make_library_sync(self) -> LibrarySync:
+        return LibrarySync(self.db_conn, get_books_dir(), APP_VERSION)
+
+    def start_library_sync(self, manual: bool = False):
+        """Baixa/reindexa os livros do catálogo em segundo plano. Chamado por
+        app/main.py ao abrir o app (manual=False) e pelo botão (manual=True)."""
+        if getattr(self, "_library_thread", None) is not None:
+            return  # já rodando
+        self._library_manual = manual
+        self.btn_sync_library.setEnabled(False)
+        thread = QThread()
+        worker = LibrarySyncWorker(self._make_library_sync())
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_library_progress)
+        worker.finished.connect(self._on_library_finished)
+        worker.finished.connect(thread.quit)
+        # A referência da QThread só pode ser solta DEPOIS que ela terminou de
+        # verdade (sinal thread.finished). Soltar antes -- por exemplo dentro
+        # de _on_library_finished, que roda enquanto a thread ainda está
+        # encerrando -- destrói o objeto com a thread rodando e o Qt derruba o
+        # app inteiro ("QThread: Destroyed while thread is still running").
+        thread.finished.connect(self._on_library_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._library_thread, self._library_worker = thread, worker
+        thread.start()
+
+    def _on_library_thread_finished(self):
+        self._library_thread = None
+        self._library_worker = None
+        self.btn_sync_library.setEnabled(True)
+
+    def _on_library_progress(self, message: str):
+        self.statusBar().showMessage(message)
+
+    def _on_library_finished(self, results):
+        manual = self._library_manual
+        self._load_documents()
+
+        lines, errors, downloaded = [], [], []
+        for r in results:
+            if r.status == SYNC_ERROR:
+                errors.append(r)
+            elif r.status == DOWNLOADED:
+                downloaded.append(r)
+            if r.status in (DOWNLOADED, REINDEXED):
+                lines.append(f"{r.title}: {r.entries} itens indexados")
+        if lines:
+            self.statusBar().showMessage("; ".join(lines), 15000)
+        elif not errors:
+            self.statusBar().showMessage("Livros em dia.", 5000)
+
+        for r in downloaded:
+            QMessageBox.information(
+                self, "Livro atualizado",
+                f"{r.title} foi baixado e importado automaticamente.\n\n"
+                f"Tamanho: {r.size_bytes / 1_048_576:.1f} MB\n"
+                f"Páginas: {r.pages}\n"
+                f"Itens indexados: {r.entries}"
+            )
+        for r in errors:
+            # Se já existe um livro funcionando, falha silenciosa na abertura
+            # (ex.: sem internet durante o culto); só avisa com janela quando
+            # não há livro nenhum ou quando o usuário clicou no botão.
+            if manual or not r.had_previous_document:
+                QMessageBox.warning(self, "Atualizar livros", f"{r.title}: {r.message}")
+            else:
+                self.statusBar().showMessage(
+                    f"Não foi possível atualizar {r.title} agora. O livro atual continua disponível.", 15000
+                )
+        if manual and not errors and not downloaded and not lines:
+            QMessageBox.information(self, "Atualizar livros", "Os livros já estão atualizados.")
 
     def _import_pdf(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Selecionar PDF", "", "Arquivos PDF (*.pdf)")

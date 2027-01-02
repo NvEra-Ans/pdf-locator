@@ -136,6 +136,24 @@ class DatabaseSchemaManager:
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_search_history_searched_at ON search_history (searched_at);")
 
+            # MIGRAÇÃO (v2.8.0): colunas que ligam um documento a um livro do
+            # catálogo gerenciado pelo app (app/library). Bancos criados antes
+            # da v2.8.0 não têm essas colunas; CREATE TABLE IF NOT EXISTS não
+            # as acrescenta, então é preciso ALTER TABLE.
+            #   catalog_id          -> qual livro do catálogo é (NULL = importado à mão)
+            #   catalog_revision    -> revisão do livro que foi baixada
+            #   index_app_version   -> versão do app que gerou a indexação; se a
+            #                          versão do app mudar, o livro é reindexado
+            cursor.execute("PRAGMA table_info(documents)")
+            existing_cols = {row[1] for row in cursor.fetchall()}
+            for col, ddl in (
+                ("catalog_id", "TEXT"),
+                ("catalog_revision", "INTEGER"),
+                ("index_app_version", "TEXT"),
+            ):
+                if col not in existing_cols:
+                    cursor.execute(f"ALTER TABLE documents ADD COLUMN {col} {ddl}")
+
             # Índices nas colunas de chave estrangeira / busca frequente. SEM
             # eles, toda exclusão ou reimportação de documento (que dispara
             # DELETE em cascata, ex.: documento -> páginas -> entry_chunks)

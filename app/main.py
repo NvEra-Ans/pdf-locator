@@ -98,6 +98,11 @@ def main():
     window = MainWindow(db_conn=db_conn)
     window.show()
 
+    # Baixa/importa os livros do catálogo (app/library) em segundo plano. Na
+    # primeira abertura baixa o livro; depois de uma atualização do app,
+    # reindexa sozinho; sem mudança, não faz nada nem usa a rede.
+    window.start_library_sync()
+
     # Verifica atualizações em segundo plano (não bloqueia a abertura do app).
     # Mantemos as referências (thread/worker/notifier) em app._update_refs
     # para que não sejam destruídas pelo garbage collector antes de terminar.
