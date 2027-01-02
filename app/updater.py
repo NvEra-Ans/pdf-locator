@@ -125,42 +125,65 @@ def check_for_updates_async(on_update_available):
     return thread, worker  # o chamador deve manter referência viva até check_finished
 
 
-def download_and_apply_update(download_url: str, progress_cb=None) -> bool:
-    """Baixa o .zip do release, extrai, e agenda a substituição dos arquivos
-    da instalação atual via script .bat que roda após o app fechar.
-    Devolve True se o processo de atualização foi agendado com sucesso
-    (o chamador deve encerrar o app logo em seguida)."""
-    try:
-        install_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.getcwd()
-        tmp_dir = tempfile.mkdtemp(prefix="locator_update_")
-        zip_path = os.path.join(tmp_dir, "update.zip")
+class UpdateCancelled(Exception):
+    """O usuário cancelou a atualização na barra de progresso."""
 
-        with urllib.request.urlopen(download_url, timeout=60) as resp:
-            total = int(resp.headers.get("Content-Length", 0))
-            downloaded = 0
-            with open(zip_path, "wb") as f:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb and total:
-                        progress_cb(downloaded, total)
 
-        extract_dir = os.path.join(tmp_dir, "extracted")
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_dir)
+def prepare_update(download_url: str, progress_cb=None) -> str:
+    """Baixa o .zip do release e extrai numa pasta temporária, e grava o script
+    .bat que vai trocar os arquivos depois que o app fechar. NÃO dispara a
+    elevação (UAC) nem fecha o app -- isso é feito pelo chamador, na thread
+    principal, depois que esta função devolver.
 
-        if not getattr(sys, "frozen", False):
-            # Ambiente de desenvolvimento (não empacotado): não há executável
-            # instalado para substituir; só deixa os arquivos baixados prontos.
-            return False
+    `progress_cb(fase, feito, total)`:
+      - fase "download": bytes baixados / bytes totais (total 0 se desconhecido)
+      - fase "extract":  arquivos extraídos / total de arquivos
+      - fase "prepare":  (0, 0) -- gravando o script de troca
+    Se `progress_cb` levantar UpdateCancelled, o preparo é interrompido.
 
-        exe_name = os.path.basename(sys.executable)
-        bat_path = os.path.join(tmp_dir, "apply_update.bat")
-        with open(bat_path, "w", encoding="utf-8") as f:
-            f.write(f"""@echo off
+    Devolve o caminho do .bat a executar, ou "" quando não há o que aplicar
+    (app rodando do código-fonte, não empacotado). Lança exceção em falha.
+
+    BUG real reportado pelo usuário (v2.8.0): a atualização baixava e
+    descompactava o pacote inteiro na thread da janela, sem nenhum aviso --
+    a interface congelava até terminar. Agora isto roda em segundo plano
+    (app/ui/update_dialog.py) com barra de progresso."""
+    cb = progress_cb or (lambda _fase, _feito, _total: None)
+    install_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.getcwd()
+    tmp_dir = tempfile.mkdtemp(prefix="locator_update_")
+    zip_path = os.path.join(tmp_dir, "update.zip")
+
+    with urllib.request.urlopen(download_url, timeout=60) as resp:
+        total = int(resp.headers.get("Content-Length", 0))
+        downloaded = 0
+        cb("download", 0, total)
+        with open(zip_path, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                cb("download", downloaded, total)
+
+    extract_dir = os.path.join(tmp_dir, "extracted")
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        members = zf.infolist()
+        cb("extract", 0, len(members))
+        for i, member in enumerate(members, start=1):
+            zf.extract(member, extract_dir)
+            cb("extract", i, len(members))
+
+    if not getattr(sys, "frozen", False):
+        # Ambiente de desenvolvimento (não empacotado): não há executável
+        # instalado para substituir; só deixa os arquivos baixados prontos.
+        return ""
+
+    cb("prepare", 0, 0)
+    exe_name = os.path.basename(sys.executable)
+    bat_path = os.path.join(tmp_dir, "apply_update.bat")
+    with open(bat_path, "w", encoding="utf-8") as f:
+        f.write(f"""@echo off
 setlocal
 set SRC={extract_dir}
 set DEST={install_dir}
@@ -176,10 +199,28 @@ xcopy "%SRC%\\*" "%DEST%\\" /E /H /Y /I > NUL
 start "" "%DEST%\\{exe_name}"
 rmdir /S /Q "{tmp_dir}"
 """)
+    return bat_path
 
-        return _launch_elevated(bat_path)
+
+def download_and_apply_update(download_url: str, progress_cb=None) -> bool:
+    """Versão síncrona (mantida por compatibilidade): prepara e aplica numa
+    chamada só. A interface usa `prepare_update` em segundo plano."""
+    try:
+        legacy = None
+        if progress_cb:
+            legacy = lambda fase, feito, total: (
+                progress_cb(feito, total) if fase == "download" and total else None
+            )
+        bat_path = prepare_update(download_url, legacy)
+        if not bat_path:
+            return False
+        return launch_elevated(bat_path)
     except Exception:
         return False
+
+
+def launch_elevated(bat_path: str) -> bool:
+    return _launch_elevated(bat_path)
 
 
 def _launch_elevated(bat_path: str) -> bool:

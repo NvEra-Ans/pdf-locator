@@ -60,6 +60,10 @@ class FakeDownloader:
         if self.fail:
             raise self.fail
         _make_book_pdf(dest, self.marker)
+        if progress_cb:
+            size = os.path.getsize(dest)
+            progress_cb(size // 2, size)
+            progress_cb(size, size)
         return validate_pdf(dest)
 
 

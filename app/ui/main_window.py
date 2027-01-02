@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QTableWidget, QTableWidgetItem, QComboBox, QTextEdit,
     QCheckBox, QFileDialog, QMessageBox, QHeaderView, QSplitter, QInputDialog,
-    QApplication
+    QApplication, QProgressBar
 )
 from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QPixmap, QFont, QKeySequence, QShortcut
@@ -466,6 +466,7 @@ class MainWindow(QMainWindow):
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progress.connect(self._on_library_progress)
+        worker.download_progress.connect(self._on_library_download_progress)
         worker.finished.connect(self._on_library_finished)
         worker.finished.connect(thread.quit)
         # A referência da QThread só pode ser solta DEPOIS que ela terminou de
@@ -483,11 +484,41 @@ class MainWindow(QMainWindow):
         self._library_worker = None
         self.btn_sync_library.setEnabled(True)
 
+    def _ensure_sync_bar(self):
+        if getattr(self, "sync_progress", None) is None:
+            bar = QProgressBar()
+            bar.setMaximumWidth(220)
+            bar.setTextVisible(True)
+            bar.hide()
+            self.statusBar().addPermanentWidget(bar)
+            self.sync_progress = bar
+        return self.sync_progress
+
     def _on_library_progress(self, message: str):
         self.statusBar().showMessage(message)
+        bar = self._ensure_sync_bar()
+        if message.startswith("Indexando"):
+            bar.setRange(0, 0)       # sem percentual: a indexação não informa andamento
+            bar.setFormat("")
+            bar.show()
+
+    def _on_library_download_progress(self, title: str, done: int, total: int):
+        bar = self._ensure_sync_bar()
+        mb = lambda n: f"{n / 1_048_576:.1f}".replace(".", ",")
+        if total > 0:
+            bar.setRange(0, 100)
+            bar.setValue(min(100, int(done * 100 / total)))
+            bar.setFormat("%p%")
+            self.statusBar().showMessage(f"Baixando {title}... {mb(done)} de {mb(total)} MB")
+        else:
+            bar.setRange(0, 0)
+            self.statusBar().showMessage(f"Baixando {title}... {mb(done)} MB")
+        bar.show()
 
     def _on_library_finished(self, results):
         manual = self._library_manual
+        if getattr(self, "sync_progress", None) is not None:
+            self.sync_progress.hide()
         self._load_documents()
 
         lines, errors, downloaded = [], [], []

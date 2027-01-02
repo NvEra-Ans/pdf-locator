@@ -10,7 +10,8 @@ from app.database.connection import DatabaseConnection
 from app.database.schema import DatabaseSchemaManager
 from app.ui.main_window import MainWindow
 from app.version import APP_NAME_SHORT, APP_VERSION
-from app.updater import check_for_updates_async, download_and_apply_update
+from app.updater import check_for_updates_async
+from app.ui.update_dialog import UpdateRunner
 from app.paths import get_db_path
 
 
@@ -60,15 +61,11 @@ class _UpdateNotifier(QObject):
             f"Deseja baixar e instalar agora? O aplicativo será reiniciado.",
         )
         if resp == QMessageBox.Yes:
-            ok = download_and_apply_update(download_url)
-            if ok:
-                self.app.quit()
-            else:
-                QMessageBox.warning(
-                    self.window, "Atualização",
-                    "Não foi possível aplicar a atualização automaticamente. "
-                    "Baixe a nova versão manualmente na página de releases do GitHub."
-                )
+            # BUG real (v2.8.0): o download rodava aqui, na thread da janela, e a
+            # interface congelava ate terminar. Agora roda em segundo plano com
+            # barra de progresso (app/ui/update_dialog.py).
+            self._runner = UpdateRunner(self.window, self.app)
+            self._runner.start(download_url)
 
 
 def main():

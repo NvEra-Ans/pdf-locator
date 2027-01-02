@@ -82,11 +82,17 @@ class LibrarySync:
 
     # ------------------------------------------------------------------ API
 
-    def sync_all(self, progress_cb: Optional[Callable[[str], None]] = None) -> List[SyncResult]:
+    def sync_all(
+        self,
+        progress_cb: Optional[Callable[[str], None]] = None,
+        bytes_cb: Optional[Callable[[str, int, int], None]] = None,
+    ) -> List[SyncResult]:
+        """`progress_cb(mensagem)` narra as etapas; `bytes_cb(titulo, baixados,
+        total)` acompanha o download (total 0 se desconhecido)."""
         results = []
         for book in self.catalog:
             try:
-                results.append(self._sync_book(book, progress_cb))
+                results.append(self._sync_book(book, progress_cb, bytes_cb))
             except DownloadError as exc:
                 results.append(SyncResult(
                     book.catalog_id, book.title, ERROR, str(exc),
@@ -115,7 +121,7 @@ class LibrarySync:
         except Exception:
             return False
 
-    def _sync_book(self, book: CatalogBook, progress_cb) -> SyncResult:
+    def _sync_book(self, book: CatalogBook, progress_cb, bytes_cb=None) -> SyncResult:
         say = progress_cb or (lambda _m: None)
         os.makedirs(self.books_dir, exist_ok=True)
         local_path = os.path.join(self.books_dir, book.filename)
@@ -132,7 +138,7 @@ class LibrarySync:
             self.downloader(
                 drive_download_url(book.drive_file_id),
                 local_path,
-                None,
+                (lambda done, total: bytes_cb(book.title, done, total)) if bytes_cb else None,
             )
             status = DOWNLOADED
         else:

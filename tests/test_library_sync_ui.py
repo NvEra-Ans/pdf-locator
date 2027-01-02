@@ -100,3 +100,23 @@ def test_second_start_while_running_is_ignored(boxes):
     w.start_library_sync()
     assert w._library_thread is first
     _wait_done(w)
+
+
+def test_sync_shows_progress_bar_during_download_and_hides_it_after(boxes):
+    w, db, books = _window()
+    w._make_library_sync = lambda: LibrarySync(db, books, "2.8.0", [BOOK], FakeDownloader())
+    # barra acompanha o download
+    w._on_library_download_progress("Livro X", 500_000, 1_000_000)
+    bar = w.sync_progress
+    assert bar.maximum() == 100 and bar.value() == 50 and not bar.isHidden()
+    assert "Baixando Livro X" in w.statusBar().currentMessage()
+    # tamanho desconhecido -> barra "ocupada"
+    w._on_library_download_progress("Livro X", 500_000, 0)
+    assert bar.maximum() == 0
+    # indexando -> ocupada
+    w._on_library_progress("Indexando Livro X...")
+    assert bar.maximum() == 0 and not bar.isHidden()
+    # fim da sincronizacao -> some
+    w.start_library_sync()
+    _wait_done(w)
+    assert bar.isHidden()
