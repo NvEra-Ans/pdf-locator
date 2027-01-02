@@ -37,6 +37,33 @@ CATALOG: List[CatalogBook] = [
         drive_file_id="1DM0Mo9ViYhRME9HfsLfHYZz76wBXzZjU",
         revision=1,
     ),
+    # Livros do Tipo A (parágrafos numerados). Os títulos são os que aparecem
+    # na capa de cada PDF. Testados em 01/01/2027: indexam sem erro, sem
+    # lacuna de numeração (ver CHANGELOG da v2.8.2 na conversa).
+    CatalogBook(
+        catalog_id="las-siete-edades",
+        title="Las Siete Edades de la Iglesia",
+        filename="Las-Siete-Edades-de-la-Iglesia.pdf",
+        profile_type="PARAGRAPH_BOOK",
+        drive_file_id="1h8GjqGfLJ7hVx5FAnheCXaYZGQ_-JrP6",
+        revision=1,
+    ),
+    CatalogBook(
+        catalog_id="los-siete-sellos",
+        title="La Revelación de Los Siete Sellos",
+        filename="La-Revelacion-de-Los-Siete-Sellos.pdf",
+        profile_type="PARAGRAPH_BOOK",
+        drive_file_id="1bzOccNhMxtRW5LBgYz4ER6G_KrNmFxdY",
+        revision=1,
+    ),
+    CatalogBook(
+        catalog_id="revelacion-de-jesucristo",
+        title="La Revelación de Jesucristo",
+        filename="La-Revelacion-de-Jesucristo.pdf",
+        profile_type="PARAGRAPH_BOOK",
+        drive_file_id="1ZncubecWovVdBfjGwTWlqsFgmV0BaNJN",
+        revision=1,
+    ),
 ]
 
 
